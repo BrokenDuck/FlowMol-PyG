@@ -51,7 +51,7 @@ def load_pretrained(model_name: str = 'flowmol3') -> FlowMol:
         load_kwargs = {}
     
     ckpt_path = model_dir / 'checkpoints' / 'last.ckpt'
-    model = FlowMol.load_from_checkpoint(ckpt_path, **load_kwargs)
+    model = FlowMol.load_from_checkpoint(ckpt_path, weights_only=False, **load_kwargs)
 
     return model
 

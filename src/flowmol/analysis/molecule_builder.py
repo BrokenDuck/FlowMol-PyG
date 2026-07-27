@@ -303,7 +303,8 @@ def build_molecule(positions, atom_types, atom_charges, bond_src_idxs, bond_dst_
 
     try:
         mol = mol.GetMol()
-    except Chem.KekulizeException:
+        Chem.SanitizeMol(mol)
+    except (Chem.KekulizeException, Exception):
         return None
 
     # Set coordinates
