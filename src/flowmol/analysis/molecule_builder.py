@@ -1,8 +1,8 @@
 import torch
 from rdkit import Chem, RDLogger
 from rdkit.Geometry import Point3D
-import dgl
 from typing import List, Dict
+from torch_geometric.data import Data
 from flowmol.data_processing.priors import rigid_alignment
 from flowmol.data_processing.utils import get_upper_edge_mask
 from torch.nn.functional import one_hot
@@ -16,20 +16,20 @@ bond_type_to_idx[None] = 0
 
 class SampledMolecule:
 
-    def __init__(self, g: dgl.DGLGraph, 
-        atom_type_map: List[str], 
+    def __init__(self, data: Data,
+        atom_type_map: List[str],
         traj_frames: Dict[str, torch.Tensor] = None,
-        ctmc_mol: bool = True, # whether the molecule was sampled from a CTMC model. Important because one-hot encodings will contain a mask token. 
-        fake_atoms: bool = False, # whether the molecule contains fake atoms,
-        exclude_charges: bool = False, 
+        ctmc_mol: bool = True,
+        fake_atoms: bool = False,
+        exclude_charges: bool = False,
         align_traj: bool = True,
         build_xt_traj=True,
         build_ep_traj=True,
         explicit_aromaticity: bool = False,
     ):
-        """Represents a molecule sampled from a model. Converts the DGL graph to an rdkit molecule and keeps all associated information."""
+        """Represents a molecule sampled from a model. Converts the PyG Data object to an rdkit molecule."""
 
-        atom_type_map = list(atom_type_map) # create a shallow copy of the atom type map so that we don't modify the original
+        atom_type_map = list(atom_type_map)  # shallow copy so we don't modify the original
 
         self.exclude_charges = exclude_charges
         self.align_traj = align_traj
@@ -38,17 +38,17 @@ class SampledMolecule:
         self.explicit_aromaticity = explicit_aromaticity
 
         if fake_atoms:
-            atom_type_map.append('Sn') # fake atoms will show up as tin, only in trajectories
+            atom_type_map.append('Sn')  # fake atoms will show up as tin
 
         if ctmc_mol:
-            atom_type_map.append('Se') # masked molecules will show up as selenium
-        
-        # save the graph
-        self.g = g
+            atom_type_map.append('Se')  # masked molecules will show up as selenium
+
+        # save the data object
+        self.g = data
 
         self.positions, self.atom_types, self.atom_charges, self.bond_types, self.bond_src_idxs, self.bond_dst_idxs = extract_moldata_from_graph(
-            copy_graph(g), 
-            atom_type_map, 
+            copy_graph(data),
+            atom_type_map,
             exclude_charges=exclude_charges,
             ctmc_mol=self.ctmc_mol,
             fake_atoms=self.fake_atoms,
@@ -59,10 +59,10 @@ class SampledMolecule:
         self.atom_type_map = atom_type_map
         self.num_atom_types = len(atom_type_map)
 
-        self.num_atoms = g.num_nodes()
+        self.num_atoms = data.num_nodes
         if self.fake_atoms:
-            fake_atom_token_idx  = len(atom_type_map) - 2 
-            fake_atom_mask = g.ndata['a_1'].argmax(dim=1) == fake_atom_token_idx
+            fake_atom_token_idx = len(atom_type_map) - 2
+            fake_atom_mask = data.a_1.argmax(dim=1) == fake_atom_token_idx
             n_fake_atoms = fake_atom_mask.sum().item()
             self.num_atoms -= n_fake_atoms
 
@@ -77,9 +77,8 @@ class SampledMolecule:
         if traj_frames is not None:
 
             if build_xt_traj:
-                self.traj_mols = self.process_traj_frames(traj_frames) # convert frames into a list of rdkit molecules
+                self.traj_mols = self.process_traj_frames(traj_frames)
 
-            # construct molecules for endpoint trajectory
             if 'x_1_pred' in traj_frames and build_ep_traj:
                 self.ep_traj_mols = self.process_traj_frames(traj_frames, ep_traj=True)
 
@@ -97,8 +96,6 @@ class SampledMolecule:
         positions = mol.GetConformer().GetPositions()
         positions = torch.from_numpy(positions)
 
-        # get atom elements as a string
-        # atom_types_str = [atom.GetSymbol() for atom in molecule.GetAtoms()]
         atom_types_idx = torch.zeros(mol.GetNumAtoms()).long()
         atom_charges = torch.zeros_like(atom_types_idx)
         for i, atom in enumerate(mol.GetAtoms()):
@@ -107,7 +104,7 @@ class SampledMolecule:
 
         # get one-hot encoded of existing bonds only (no non-existing bonds)
         adj = torch.from_numpy(Chem.rdmolops.GetAdjacencyMatrix(mol, useBO=True))
-        edge_index = adj.triu().nonzero().contiguous() # upper triangular portion of adjacency matrix
+        edge_index = adj.triu().nonzero().contiguous()  # upper triangular portion
 
         bond_types = adj[edge_index[:, 0], edge_index[:, 1]]
         bond_src_idxs = edge_index[:, 0]
@@ -115,23 +112,24 @@ class SampledMolecule:
         bond_types[bond_types == 1.5] = 4
         edge_attr = bond_types.type(torch.int32)
 
-        # create graph
-        g = dgl.graph((bond_src_idxs, bond_dst_idxs), num_nodes=mol.GetNumAtoms())
+        # create PyG Data object
+        data = Data(
+            edge_index=torch.stack([bond_src_idxs, bond_dst_idxs], dim=0),
+            num_nodes=mol.GetNumAtoms(),
+            x_1=positions,
+            a_1=one_hot(atom_types_idx.long(), num_classes=len(atom_type_map)).float(),
+            c_1=one_hot(atom_charges.long() + 2, num_classes=6).float(),
+            e_1=one_hot(edge_attr.long(), num_classes=5).float(),
+            upper_edge_mask=torch.ones(bond_src_idxs.shape[0]).bool(),
+        )
 
-        # add data to the graph
-        g.ndata['x_1'] = positions
-        g.ndata['a_1'] = one_hot(atom_types_idx.long(), num_classes=len(atom_type_map)).float()
-        g.ndata['c_1'] = one_hot(atom_charges.long() + 2, num_classes=6).float()
-        g.edata['e_1'] = one_hot(edge_attr.long(), num_classes=5).float()
-        g.edata['ue_mask'] = torch.ones(g.num_edges()).bool()
+        return cls(data, atom_type_map=atom_type_map, **kwargs)
 
-        return cls(g, atom_type_map=atom_type_map, **kwargs)
-    
     # this code is adapted from MiDi: https://github.com/cvignac/MiDi/blob/ba07fc5b1313855c047ba0b90e7aceae47e34e38/midi/analysis/rdkit_functions.py
     def build_molecule(self):
         mol = build_molecule(self.positions, self.atom_types, self.atom_charges, self.bond_src_idxs, self.bond_dst_idxs, self.bond_types)
         return mol
-    
+
     def compute_valencies(self, arom_dependent: bool = False):
         """Compute the valencies of every atom in the molecule. Returns a tensor of shape (num_atoms,)."""
 
@@ -142,7 +140,6 @@ class SampledMolecule:
         adj[self.bond_src_idxs, self.bond_dst_idxs] = adjusted_bond_types
         adj[self.bond_dst_idxs, self.bond_src_idxs] = adjusted_bond_types
 
-
         valencies = torch.sum(adj, dim=-1)
 
         if arom_dependent:
@@ -150,49 +147,42 @@ class SampledMolecule:
             non_arom_valence = (valencies - n_arom*1.5).long()
             valencies = torch.stack([n_arom, non_arom_valence], dim=1)
 
-        
         return valencies
-    
+
     def process_traj_frames(self, traj_frames: Dict[str, torch.Tensor], ep_traj: bool = False):
         """Converts the trajectory frames to a list of rdkit molecules."""
-        # convert the frames to a list of rdkit molecules
-        g_dummy = copy_graph(self.g)
+        data_dummy = copy_graph(self.g)
 
         if ep_traj:
             n_frames = traj_frames['x_1_pred'].shape[0]
             x_final = traj_frames['x_1_pred'][-1]
         else:
             n_frames = traj_frames['x'].shape[0]
-            x_final = traj_frames['x'][-1] # has shape (n_atoms, 3)
+            x_final = traj_frames['x'][-1]
 
         traj_mols = []
         for frame_idx in range(n_frames):
 
-            # put current frame data into graph
+            # put current frame data into the dummy data object
             for feat in traj_frames.keys():
 
                 if '1_pred' in feat:
                     continue
-
-                if feat == 'e':
-                    data_src = g_dummy.edata
-                else:
-                    data_src = g_dummy.ndata
 
                 if ep_traj:
                     traj_key = f'{feat}_1_pred'
                 else:
                     traj_key = feat
 
-                data_src[f'{feat}_1'] = traj_frames[traj_key][frame_idx].clone()
+                setattr(data_dummy, f'{feat}_1', traj_frames[traj_key][frame_idx].clone())
 
-            # extract mol data from graph
+            # extract mol data from data object
             positions, atom_types, atom_charges, bond_types, bond_src_idxs, bond_dst_idxs = extract_moldata_from_graph(
-                g_dummy, 
+                data_dummy,
                 self.atom_type_map,
                 ctmc_mol=self.ctmc_mol,
                 fake_atoms=self.fake_atoms,
-                show_fake_atoms=True, # for trajectories, we want to show fake atoms
+                show_fake_atoms=True,  # for trajectories, we want to show fake atoms
                 explicit_aromaticity=self.explicit_aromaticity
                 )
 
@@ -203,7 +193,6 @@ class SampledMolecule:
             # build rdkit molecule
             mol = build_molecule(positions, atom_types, atom_charges, bond_src_idxs, bond_dst_idxs, bond_types)
 
-            # add mol to list
             traj_mols.append(mol)
 
         traj_mols = [mol for mol in traj_mols if mol is not None]
@@ -212,46 +201,43 @@ class SampledMolecule:
             print(f'WARNING: {len(traj_frames) - len(traj_mols)} frames were not converted to rdkit molecules')
 
         return traj_mols
-    
 
-def extract_moldata_from_graph(g: dgl.DGLGraph, 
-                               atom_type_map: List[str], 
-                               exclude_charges: bool = False, 
-                               ctmc_mol: bool = False, 
-                               fake_atoms: bool = False, 
+
+def extract_moldata_from_graph(data: Data,
+                               atom_type_map: List[str],
+                               exclude_charges: bool = False,
+                               ctmc_mol: bool = False,
+                               fake_atoms: bool = False,
                                show_fake_atoms: bool = False,
                                explicit_aromaticity: bool = False
                                ):
 
-    # if fake atoms are present, identify them
+    # if fake atoms are present, remove them from the graph
     if fake_atoms and not show_fake_atoms:
-        fake_atom_token_idx  = len(atom_type_map) - 2 
-        fake_atom_mask = g.ndata['a_1'].argmax(dim=1) == fake_atom_token_idx
-        fake_atom_idxs = torch.where(fake_atom_mask)[0]
-        g.remove_nodes(fake_atom_idxs)
+        fake_atom_token_idx = len(atom_type_map) - 2
+        fake_atom_mask = data.a_1.argmax(dim=1) == fake_atom_token_idx
+        keep_mask = ~fake_atom_mask
+        data = filter_nodes(data, keep_mask)
 
     # extract node-level features
-    positions = g.ndata['x_1']
-
-    # extract node-level features
-    positions = g.ndata['x_1']
-    atom_types = g.ndata['a_1'].argmax(dim=1)
+    positions = data.x_1
+    atom_types = data.a_1.argmax(dim=1)
     atom_types = [atom_type_map[int(atom)] for atom in atom_types]
 
     if exclude_charges:
         atom_charges = None
     else:
-        atom_charges = g.ndata['c_1'].argmax(dim=1) - 2 # implicit assumption that index 0 charge is -2
+        atom_charges = data.c_1.argmax(dim=1) - 2
 
-    # get bond types and atom indicies for every edge, convert types from simplex to integer
-    bond_types = g.edata['e_1'].argmax(dim=1)
-    # set masked bonds to 0
+    # get bond types and atom indices for every edge
+    bond_types = data.e_1.argmax(dim=1)
     mask_idx = 5 if explicit_aromaticity else 4
-    bond_types[bond_types == mask_idx] = 0 # set masked bonds to 0
-    bond_src_idxs, bond_dst_idxs = g.edges()
+    bond_types[bond_types == mask_idx] = 0  # set masked bonds to 0
+    bond_src_idxs = data.edge_index[0]
+    bond_dst_idxs = data.edge_index[1]
 
     # get just the upper triangle of the adjacency matrix
-    upper_edge_mask = g.edata['ue_mask']
+    upper_edge_mask = data.upper_edge_mask
     bond_types = bond_types[upper_edge_mask]
     bond_src_idxs = bond_src_idxs[upper_edge_mask]
     bond_dst_idxs = bond_dst_idxs[upper_edge_mask]
@@ -265,9 +251,44 @@ def extract_moldata_from_graph(g: dgl.DGLGraph,
     return positions, atom_types, atom_charges, bond_types, bond_src_idxs, bond_dst_idxs
 
 
+def filter_nodes(data: Data, keep_mask: torch.Tensor) -> Data:
+    """Create a new Data object with only the kept nodes, re-indexing edges accordingly."""
+    new_indices = torch.full((data.num_nodes,), -1, dtype=torch.long)
+    new_indices[keep_mask] = torch.arange(keep_mask.sum().item())
+
+    # filter edges: keep only edges where both endpoints are kept
+    src, dst = data.edge_index
+    edge_keep = keep_mask[src] & keep_mask[dst]
+    new_edge_index = torch.stack([new_indices[src[edge_keep]], new_indices[dst[edge_keep]]], dim=0)
+
+    # get all attributes to copy
+    node_attrs = {}
+    for key in data.keys():
+        val = getattr(data, key, None)
+        if val is None or not isinstance(val, torch.Tensor):
+            continue
+        if val.shape[0] == data.num_nodes:
+            node_attrs[key] = val[keep_mask]
+
+    edge_attrs = {}
+    for key in data.keys():
+        val = getattr(data, key, None)
+        if val is None or not isinstance(val, torch.Tensor):
+            continue
+        if val.shape[0] == data.num_edges and key != 'edge_index':
+            edge_attrs[key] = val[edge_keep]
+
+    new_data = Data(
+        edge_index=new_edge_index,
+        num_nodes=keep_mask.sum().item(),
+        **node_attrs,
+        **edge_attrs,
+    )
+    return new_data
+
+
 def build_molecule(positions, atom_types, atom_charges, bond_src_idxs, bond_dst_idxs, bond_types):
     """Builds a rdkit molecule from the given atom and bond information."""
-    # create a rdkit molecule and add atoms to it
     mol = Chem.RWMol()
     for atom_type, charge in zip(atom_types, atom_charges):
         a = Chem.Atom(atom_type)
@@ -275,7 +296,6 @@ def build_molecule(positions, atom_types, atom_charges, bond_src_idxs, bond_dst_
             a.SetFormalCharge(int(charge))
         mol.AddAtom(a)
 
-    # add bonds to rdkit molecule
     for bond_type, src_idx, dst_idx in zip(bond_types, bond_src_idxs, bond_dst_idxs):
         src_idx = int(src_idx)
         dst_idx = int(dst_idx)
@@ -297,37 +317,29 @@ def build_molecule(positions, atom_types, atom_charges, bond_src_idxs, bond_dst_
     return mol
 
 
-def copy_graph(g: dgl.DGLGraph) -> dgl.DGLGraph:
-    
-    # get edges
-    edges = g.edges(form='uv')
-
-    # get number of nodes
-    num_nodes = g.num_nodes()
-
-    g_copy = dgl.graph(edges, num_nodes=num_nodes, device=g.device)
-
-    # transfer over node features
-    for nfeat in g.ndata.keys():
-        g_copy.ndata[nfeat] = g.ndata[nfeat].detach().clone()
-
-    # transfer over edge features
-    for efeat in g.edata.keys():
-        g_copy.edata[efeat] = g.edata[efeat].detach().clone()
+def copy_graph(data: Data) -> Data:
+    return data.clone()
 
 
-    return g_copy
-
-def dataset_mol_to_sampled_mol(g, atom_type_map, state='1_true', **kwargs) -> SampledMolecule:
+def dataset_mol_to_sampled_mol(data, atom_type_map, state='1_true', **kwargs) -> SampledMolecule:
+    data = data.clone()
     for feat in 'xace':
-        if feat == 'e':
-            data_src = g.edata
-        else:
-            data_src = g.ndata
-        data_src[f'{feat}_1'] = data_src[f'{feat}_{state}']
+        src_key = f'{feat}_{state}'
+        val = getattr(data, src_key, None)
+        if val is not None:
+            setattr(data, f'{feat}_1', val)
 
-    g.edata['ue_mask'] = get_upper_edge_mask(g)
-    return SampledMolecule(g, atom_type_map, **kwargs)
+    if not hasattr(data, 'upper_edge_mask') or data.upper_edge_mask is None:
+        from torch_geometric.data import Batch
+        # compute upper_edge_mask for a single graph
+        # nodes per graph is just num_nodes, edges per graph is num_nodes*(num_nodes-1)
+        n = data.num_nodes
+        n_upper = n * (n - 1) // 2
+        ue_mask = torch.zeros(data.num_edges, dtype=torch.bool)
+        ue_mask[:n_upper] = True
+        data.upper_edge_mask = ue_mask
 
-def dataset_mol_to_rdmol(g, atom_type_map, **kwargs):
-    return dataset_mol_to_sampled_mol(g, atom_type_map, **kwargs).rdkit_mol
+    return SampledMolecule(data, atom_type_map, **kwargs)
+
+def dataset_mol_to_rdmol(data, atom_type_map, **kwargs):
+    return dataset_mol_to_sampled_mol(data, atom_type_map, **kwargs).rdkit_mol

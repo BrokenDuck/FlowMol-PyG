@@ -2,7 +2,7 @@ from torch.distributions import Exponential
 from scipy.optimize import linear_sum_assignment
 import torch
 from torch.nn.functional import softmax, one_hot
-import dgl
+from torch_geometric.nn import global_mean_pool
 from flowmol.utils.dirflow import simplex_proj
 
 def gaussian(n: int, d: int, std: float = 1.0, simplex_center: bool = False):
@@ -10,7 +10,7 @@ def gaussian(n: int, d: int, std: float = 1.0, simplex_center: bool = False):
     Generate a prior feature by sampling from a Gaussian distribution.
     """
     p = torch.randn(n, d) * std
-    
+
     if simplex_center:
         p = p + 1/d
     return p
@@ -24,16 +24,15 @@ def centered_normal_prior(n: int, d: int, std: float = 4.0):
     prior_feat = prior_feat - prior_feat.mean(dim=0, keepdim=True)
     return prior_feat
 
-def centered_normal_prior_batched_graph(g: dgl.DGLGraph, node_batch_idx: torch.Tensor, std: float = 4.0):
+def centered_normal_prior_batched_graph(num_nodes: int, node_batch_idx: torch.Tensor, std: float = 4.0):
 
-    n = g.num_nodes()
-    prior_sample = torch.randn(n, 3, device=g.device)
-    with g.local_scope():
-        g.ndata['prior_sample'] = prior_sample
-        prior_sample = prior_sample - dgl.readout_nodes(g, feat='prior_sample', op='mean')[node_batch_idx]
+    device = node_batch_idx.device
+    prior_sample = torch.randn(num_nodes, 3, device=device)
+    mean_per_graph = global_mean_pool(prior_sample, node_batch_idx)
+    prior_sample = prior_sample - mean_per_graph[node_batch_idx]
 
     return prior_sample
-    
+
 
 
 def barycenter_prior(n: int, d: int, blur: float = 0.0):
@@ -108,7 +107,7 @@ def ctmc_masked_prior(n: int, d: int):
 
 def align_prior(prior_feat: torch.Tensor, dst_feat: torch.Tensor, permutation=False, rigid_body=False, n_alignments: int = 1):
     """
-    Aligns a prior feature to a destination feature. 
+    Aligns a prior feature to a destination feature.
     """
     for _ in range(n_alignments):
         if permutation:
@@ -182,7 +181,7 @@ def batched_rigid_alignment(x_0, x_1, pre_centered=False):
         b = 1
         x_0 = x_0.unsqueeze(0)
         x_1 = x_1.unsqueeze(0)
-         
+
     elif len(x_0.shape) == 3:
         b, n, d = x_0.shape
 
@@ -190,7 +189,7 @@ def batched_rigid_alignment(x_0, x_1, pre_centered=False):
     if pre_centered:
         x_0_mean = torch.zeros(b, 1, d)
         x_1_mean = torch.zeros(b, 1, d)
-        x_0_c = x_0 
+        x_0_c = x_0
         x_1_c = x_1
     else:
         x_0_mean = x_0.mean(dim=1, keepdim=True)
@@ -199,36 +198,20 @@ def batched_rigid_alignment(x_0, x_1, pre_centered=False):
         x_1_c = x_1 - x_1_mean
 
     # Covariance matrix
-    # x_0_c has shape (b, n, d) as does x_1_c
-    # H shold have shape (b, d, d)
-    # below is the line for the unbatched version, followed by the batched version
-    # H = x_0_c.T.mm(x_1_c)
-    H = torch.einsum('bnd,bnm->bdm', x_0_c, x_1_c)    
-    
+    H = torch.einsum('bnd,bnm->bdm', x_0_c, x_1_c)
+
     U, S, V = torch.svd(H)
     # Rotation matrix
-    # U and V both have shape (b, d, d)
-    # R should have shape (b, d, d)
-    # below is the line for the unbatched version, followed by the batched version
-    # R = V.mm(U.T)
     R = torch.einsum('bxy,bjk->bxj', V, U)
 
     # Translation vector
     if pre_centered:
         t = torch.zeros(b, 1, d)
     else:
-        # R has shape (b, d, d)
-        # x_0_mean has shape (b, 1, d)
-        # t = x_1_mean - R.mm(x_0_mean.T).T # has shape (b, 1, D)
         t = x_1_mean - torch.einsum('bxy,bjk->bjy', R, x_0_mean)
-        
+
 
     # apply rotation to x_0_c
-    # x_0_c has shape (b, n, d)
-    # R has shape (b, d, d)
-    # x_0_aligned should have shape (b, n, d)
-    # below is the line for the unbatched version, followed by the batched version
-    # x_0_aligned = x_0_c.mm(R.T)
     x_0_aligned = torch.einsum('bxy,bjk->bxk', x_0_c, R)
 
     # move x_0_aligned to its original frame
@@ -264,7 +247,7 @@ inference_prior_register = {
 }
 
 @torch.no_grad()
-def coupled_node_prior(dst_dict: dict, 
+def coupled_node_prior(dst_dict: dict,
                      prior_config: dict):
     prior_dict = {}
 
@@ -310,7 +293,7 @@ def edge_prior(upper_edge_mask: torch.Tensor, edge_prior_config: dict, explicit_
     n_non_mask_bond_types = 5 if explicit_aromaticity else 4
     upper_edge_prior = prior_fn(n_upper_edges, n_non_mask_bond_types, **edge_prior_config['kwargs'])
 
-    edge_prior = torch.zeros(upper_edge_mask.shape[0], upper_edge_prior.shape[1])
-    edge_prior[upper_edge_mask] = upper_edge_prior
-    edge_prior[~upper_edge_mask] = upper_edge_prior
-    return edge_prior
+    edge_prior_tensor = torch.zeros(upper_edge_mask.shape[0], upper_edge_prior.shape[1])
+    edge_prior_tensor[upper_edge_mask] = upper_edge_prior
+    edge_prior_tensor[~upper_edge_mask] = upper_edge_prior
+    return edge_prior_tensor

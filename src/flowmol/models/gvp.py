@@ -1,10 +1,9 @@
 import torch
 from torch import nn, einsum
-import dgl
-import dgl.function as fn
 from typing import List, Tuple, Union, Dict
 import math
-from dgl.nn.functional import edge_softmax
+from torch_scatter import scatter
+from torch_geometric.utils import softmax
 from flowmol.utils.embedding import _rbf
 
 # helper functions
@@ -14,7 +13,7 @@ def exists(val):
 def _norm_no_nan(x, axis=-1, keepdims=False, eps=1e-8, sqrt=True):
     '''
     L2 norm of tensor clamped above a minimum value `eps`.
-    
+
     :param sqrt: if `False`, returns the square of the L2 norm
     '''
     out = torch.clamp(torch.sum(torch.square(x), axis, keepdims), min=eps)
@@ -85,8 +84,6 @@ class GVP(nn.Module):
         else:
             self.scalar_to_vector_gates = None
 
-        # self.scalar_to_vector_gates = nn.Linear(dim_feats_out, dim_vectors_out) if vector_gating else None
-
     def forward(self, data):
         feats, vectors = data
         b, n, _, v, c  = *feats.shape, *vectors.shape
@@ -98,7 +95,7 @@ class GVP(nn.Module):
         assert n == self.dim_feats_in, 'scalar features have wrong dimensions'
 
         Vh = einsum('b v c, v h -> b h c', vectors, self.Wh) # has shape (batch_size, dim_h, 3)
-        
+
         # if we are including cross-product features, compute them here
         if self.n_cp_feats > 0:
             # convert dim_vectors_in vectors to n_cp_feats*2 vectors
@@ -127,11 +124,8 @@ class GVP(nn.Module):
 
         vectors_out = self.vectors_activation(gating) * Vu
 
-        # if torch.isnan(feats_out).any() or torch.isnan(vectors_out).any():
-        #     raise ValueError("NaNs in GVP forward pass")
-
         return (feats_out, vectors_out)
-    
+
 class _VDropout(nn.Module):
     '''
     Vector channel dropout where the elements of each
@@ -154,7 +148,7 @@ class _VDropout(nn.Module):
         ).unsqueeze(-1)
         x = mask * x / (1 - self.drop_rate)
         return x
-    
+
 class GVPDropout(nn.Module):
     """ Separate dropout for scalars and vectors. """
     def __init__(self, rate):
@@ -182,40 +176,37 @@ class GVPLayerNorm(nn.Module):
         vn = torch.sqrt(torch.mean(vn, dim=-2, keepdim=True) + self.eps ) + self.eps
         normed_vectors = vectors / vn
         return normed_feats, normed_vectors
-    
+
 
 
 class GVPConv(nn.Module):
 
     """GVP graph convolution on a homogenous graph."""
 
-    def __init__(self, 
-                  scalar_size: int = 128, 
-                  vector_size: int = 16, 
+    def __init__(self,
+                  scalar_size: int = 128,
+                  vector_size: int = 16,
                   n_cp_feats: int = 0,
-                  scalar_activation=nn.SiLU, 
+                  scalar_activation=nn.SiLU,
                   vector_activation=nn.Sigmoid,
-                  n_message_gvps: int = 1, 
+                  n_message_gvps: int = 1,
                   n_update_gvps: int = 1,
                   attention: bool = False,
                   s_message_dim: int = None,
                   v_message_dim: int = None,
                   n_heads: int = 1,
                   n_expansion_gvps: int = 1,
-                  use_dst_feats: bool = False, 
+                  use_dst_feats: bool = False,
                   dst_feat_msg_reduction_factor: float = 4,
-                  rbf_dmax: float = 20, 
+                  rbf_dmax: float = 20,
                   rbf_dim: int = 16,
-                  edge_feat_size: int = 0, 
-                  message_norm: Union[float, str] = 10, 
+                  edge_feat_size: int = 0,
+                  message_norm: Union[float, str] = 10,
                   dropout: float = 0.0,
                   ):
-        
+
         super().__init__()
 
-        # self.edge_type = edge_type
-        # self.src_ntype = edge_type[0]
-        # self.dst_ntype = edge_type[2]
         self.scalar_size = scalar_size
         self.vector_size = vector_size
         self.n_cp_feats = n_cp_feats
@@ -238,7 +229,7 @@ class GVPConv(nn.Module):
 
         if s_message_dim is None:
             self.s_message_dim = scalar_size
-        
+
         if v_message_dim is None:
             self.v_message_dim = vector_size
 
@@ -268,20 +259,20 @@ class GVPConv(nn.Module):
                     dim_vectors_out = max(self.v_message_dim, vector_size)
 
                 compression_gvps.append(
-                    GVP(dim_vectors_in=dim_vectors_in, 
+                    GVP(dim_vectors_in=dim_vectors_in,
                         dim_vectors_out=dim_vectors_out,
                         n_cp_feats=n_cp_feats,
-                        dim_feats_in=dim_feats_in, 
+                        dim_feats_in=dim_feats_in,
                         dim_feats_out=dim_feats_out,
-                        feats_activation=scalar_activation(), 
-                        vectors_activation=vector_activation(), 
+                        feats_activation=scalar_activation(),
+                        vectors_activation=vector_activation(),
                         vector_gating=True)
                 )
             self.node_compression = nn.Sequential(*compression_gvps)
         else:
             self.node_compression = nn.Identity()
 
-        if attention:            
+        if attention:
             # compute number of features per attention head
             if self.s_message_dim % n_heads != 0 or self.v_message_dim % n_heads != 0:
                 raise ValueError("Number of attention heads must divide the message size.")
@@ -330,21 +321,19 @@ class GVPConv(nn.Module):
 
             # on the first layer, there is an extra edge vector for the displacement vector between the two node positions
             if i == 0:
-                dim_vectors_in += 1 
+                dim_vectors_in += 1
                 dim_feats_in += rbf_dim + edge_feat_size
             else:
                 # if not first layer, input size is the output size of the previous layer
                 dim_feats_in = dim_feats_out
                 dim_vectors_in = dim_vectors_out
-                
+
             # if this is the first layer and we are using destination node features to compute messages, add them to the input dimensions
             if use_dst_feats and i == 0:
                 dim_vectors_in += v_dst_feats_for_messages
                 dim_feats_in += s_dst_feats_for_messages
 
             # determine number of scalars output from this layer
-            # if message size is smaller than scalar size, do linear interpolation on layer sizes through the gvps
-            # otherwise, jump to final output size at first gvp and stay there to the end
             if self.s_message_dim < scalar_size:
                 dim_feats_out = int(s_slope*i + scalar_size)
                 if i == n_message_gvps - 1:
@@ -362,13 +351,13 @@ class GVPConv(nn.Module):
 
 
             message_gvps.append(
-                GVP(dim_vectors_in=dim_vectors_in, 
+                GVP(dim_vectors_in=dim_vectors_in,
                     dim_vectors_out=dim_vectors_out,
                     n_cp_feats=n_cp_feats,
-                    dim_feats_in=dim_feats_in, 
+                    dim_feats_in=dim_feats_in,
                     dim_feats_out=dim_feats_out,
-                    feats_activation=scalar_activation(), 
-                    vectors_activation=vector_activation(), 
+                    feats_activation=scalar_activation(),
+                    vectors_activation=vector_activation(),
                     vector_gating=True)
             )
         self.edge_message = nn.Sequential(*message_gvps)
@@ -377,17 +366,17 @@ class GVPConv(nn.Module):
         update_gvps = []
         for i in range(n_update_gvps):
             update_gvps.append(
-                GVP(dim_vectors_in=vector_size, 
-                    dim_vectors_out=vector_size, 
+                GVP(dim_vectors_in=vector_size,
+                    dim_vectors_out=vector_size,
                     n_cp_feats=n_cp_feats,
-                    dim_feats_in=scalar_size, 
-                    dim_feats_out=scalar_size, 
-                    feats_activation=scalar_activation(), 
-                    vectors_activation=vector_activation(), 
+                    dim_feats_in=scalar_size,
+                    dim_feats_out=scalar_size,
+                    feats_activation=scalar_activation(),
+                    vectors_activation=vector_activation(),
                     vector_gating=True)
             )
         self.node_update = nn.Sequential(*update_gvps)
-        
+
         self.dropout = GVPDropout(self.dropout_rate)
         self.message_layer_norm = GVPLayerNorm(self.scalar_size)
         self.update_layer_norm = GVPLayerNorm(self.scalar_size)
@@ -399,9 +388,9 @@ class GVPConv(nn.Module):
                 assert isinstance(self.message_norm, (float, int)), "message_norm must be either 'mean', 'sum', or a number"
 
         if self.message_norm == 'mean':
-            self.agg_func = fn.mean
+            self.aggregation = 'mean'
         else:
-            self.agg_func = fn.sum
+            self.aggregation = 'sum'
 
 
         # if message size is smaller than node embedding size, we need to project aggregated messages back to the node embedding size
@@ -419,20 +408,20 @@ class GVPConv(nn.Module):
                 dim_vectors_out = vector_size
 
                 projection_gvps.append(
-                    GVP(dim_vectors_in=dim_vectors_in, 
+                    GVP(dim_vectors_in=dim_vectors_in,
                         dim_vectors_out=dim_vectors_out,
                         n_cp_feats=n_cp_feats,
-                        dim_feats_in=dim_feats_in, 
+                        dim_feats_in=dim_feats_in,
                         dim_feats_out=dim_feats_out,
-                        feats_activation=scalar_activation(), 
-                        vectors_activation=vector_activation(), 
+                        feats_activation=scalar_activation(),
+                        vectors_activation=vector_activation(),
                         vector_gating=True)
                 )
             self.message_expansion = nn.Sequential(*projection_gvps)
         else:
             self.message_expansion = nn.Identity()
 
-    def forward(self, g: dgl.DGLGraph, 
+    def forward(self, edge_index: torch.Tensor,
                 scalar_feats: torch.Tensor,
                 coord_feats: torch.Tensor,
                 vec_feats: torch.Tensor,
@@ -441,103 +430,86 @@ class GVPConv(nn.Module):
                 d: torch.Tensor = None):
         # vec_feat has shape (n_nodes, n_vectors, 3)
 
-        with g.local_scope():
+        src, dst = edge_index
+        num_nodes = scalar_feats.shape[0]
 
-            g.ndata['s'] = scalar_feats
-            g.ndata['x'] = coord_feats
-            g.ndata['v'] = vec_feats
+        # compute normalized displacement vectors and RBF distances if not provided
+        if x_diff is None or d is None:
+            x_diff_raw = coord_feats[src] - coord_feats[dst]
+            dij = _norm_no_nan(x_diff_raw, keepdims=True) + 1e-8
+            x_diff = x_diff_raw / dij
+            d = _rbf(dij.squeeze(1), D_max=self.rbf_dmax, D_count=self.rbf_dim)
 
-            if x_diff is not None and d is not None:
-                g.edata['x_diff'] = x_diff
-                g.edata['d'] = d
+        # edge feature
+        if self.edge_feat_size > 0:
+            assert edge_feats is not None, "Edge features must be provided."
 
-            # edge feature
-            if self.edge_feat_size > 0:
-                assert edge_feats is not None, "Edge features must be provided."
-                g.edata["ef"] = edge_feats
+        # apply node compression
+        s_compressed, v_compressed = self.node_compression((scalar_feats, vec_feats))
 
-            # normalize x_diff and compute rbf embedding of edge distance
-            # dij = torch.norm(g.edges[self.edge_type].data['x_diff'], dim=-1, keepdim=True)
-            if 'x_diff' not in g.edata:
-                # get vectors between node positions
-                g.apply_edges(fn.u_sub_v("x", "x", "x_diff"))
-                dij = _norm_no_nan(g.edata['x_diff'], keepdims=True) + 1e-8
-                g.edata['x_diff'] = g.edata['x_diff'] / dij
-                g.edata['d'] = _rbf(dij.squeeze(1), D_max=self.rbf_dmax, D_count=self.rbf_dim)
+        if self.use_dst_feats:
+            s_dst_msg, v_dst_msg = self.dst_feat_msg_projection((s_compressed, v_compressed))
 
+        # compute messages on every edge
+        # concatenate x_diff and v on every edge to produce vector features
+        edge_vec_feats = [x_diff.unsqueeze(1), v_compressed[src]]
+        if self.use_dst_feats:
+            edge_vec_feats.append(v_dst_msg[dst])
+        edge_vec_feats = torch.cat(edge_vec_feats, dim=1)
 
-            # apply node compression
-            g.ndata['s'], g.ndata['v'] = self.node_compression((g.ndata['s'], g.ndata['v']))
+        # create scalar features for messages
+        edge_scalar_feats = [s_compressed[src], d]
+        if self.edge_feat_size > 0:
+            edge_scalar_feats.append(edge_feats)
+        if self.use_dst_feats:
+            edge_scalar_feats.append(s_dst_msg[dst])
+        edge_scalar_feats = torch.cat(edge_scalar_feats, dim=1)
 
-            if self.use_dst_feats:
-                g.ndata['s_dst_msg'] , g.ndata['v_dst_msg'] = self.dst_feat_msg_projection((g.ndata['s'], g.ndata['v']))
+        # compute messages through GVP stack
+        scalar_msg, vec_msg = self.edge_message((edge_scalar_feats, edge_vec_feats))
 
-            # compute messages on every edge
-            g.apply_edges(self.message)
+        # if attention, multiply messages by attention weights
+        if self.attention:
+            scalar_msg_body = scalar_msg[:, :self.s_message_dim]
+            att_logits = scalar_msg[:, self.s_message_dim:]
+            att_logits = self.att_weight_projection(att_logits)
+            att_weights = softmax(att_logits, index=dst, num_nodes=num_nodes)
+            s_att_weights = att_weights[:, :self.n_heads]
+            v_att_weights = att_weights[:, self.n_heads:]
+            s_att_weights = s_att_weights.repeat_interleave(self.s_feats_per_head, dim=1)
+            v_att_weights = v_att_weights.repeat_interleave(self.v_feats_per_head, dim=1)
+            scalar_msg = scalar_msg_body * s_att_weights
+            vec_msg = vec_msg * v_att_weights.unsqueeze(-1)
 
-            # if self.attenion, multiple messages by attention weights
-            if self.attention:
-                scalar_msg, att_logits = g.edata['scalar_msg'][:, :self.s_message_dim], g.edata['scalar_msg'][:, self.s_message_dim:]
-                att_logits = self.att_weight_projection(att_logits)
-                att_weights = edge_softmax(g, att_logits)
-                s_att_weights = att_weights[:, :self.n_heads]
-                v_att_weights = att_weights[:, self.n_heads:]
-                s_att_weights = s_att_weights.repeat_interleave(self.s_feats_per_head, dim=1)
-                v_att_weights = v_att_weights.repeat_interleave(self.v_feats_per_head, dim=1)
-                g.edata['scalar_msg'] = scalar_msg * s_att_weights
-                g.edata['vec_msg'] = g.edata['vec_msg'] * v_att_weights.unsqueeze(-1)
+        # aggregate messages to destination nodes
+        agg_scalar = scatter(scalar_msg, dst, dim=0, dim_size=num_nodes, reduce=self.aggregation)
+        agg_vec = scatter(vec_msg, dst, dim=0, dim_size=num_nodes, reduce=self.aggregation)
 
-            # aggregate messages from every edge
-            g.update_all(fn.copy_e("scalar_msg", "m"), self.agg_func("m", "scalar_msg"))
-            g.update_all(fn.copy_e("vec_msg", "m"), self.agg_func("m", "vec_msg"))
+        # apply message norm
+        if isinstance(self.message_norm, str):
+            z = 1
+        else:
+            z = self.message_norm
 
-            # get aggregated scalar and vector messages
-            if isinstance(self.message_norm, str):
-                z = 1
-            else:
-                z = self.message_norm
+        agg_scalar = agg_scalar / z
+        agg_vec = agg_vec / z
 
-            scalar_msg = g.ndata["scalar_msg"] / z
-            vec_msg = g.ndata["vec_msg"] / z
+        # apply projection (expansion) to aggregated messages
+        agg_scalar, agg_vec = self.message_expansion((agg_scalar, agg_vec))
 
-            # apply projection (expansion) to aggregated messages
-            scalar_msg, vec_msg = self.message_expansion((scalar_msg, vec_msg))
+        # dropout scalar and vector messages
+        agg_scalar, agg_vec = self.dropout(agg_scalar, agg_vec)
 
-            # dropout scalar and vector messages
-            scalar_msg, vec_msg = self.dropout(scalar_msg, vec_msg)
+        # update scalar and vector features, apply layernorm
+        scalar_feat = scalar_feats + agg_scalar
+        vec_feat = vec_feats + agg_vec
+        scalar_feat, vec_feat = self.message_layer_norm((scalar_feat, vec_feat))
 
-            # update scalar and vector features, apply layernorm
-            scalar_feat = scalar_feats + scalar_msg
-            vec_feat = vec_feats + vec_msg
-            scalar_feat, vec_feat = self.message_layer_norm((scalar_feat, vec_feat))
-
-            # apply node update function, apply dropout to residuals, apply layernorm
-            scalar_residual, vec_residual = self.node_update((scalar_feat, vec_feat))
-            scalar_residual, vec_residual = self.dropout(scalar_residual, vec_residual)
-            scalar_feat = scalar_feat + scalar_residual
-            vec_feat = vec_feat + vec_residual
-            scalar_feat, vec_feat = self.update_layer_norm((scalar_feat, vec_feat))
+        # apply node update function, apply dropout to residuals, apply layernorm
+        scalar_residual, vec_residual = self.node_update((scalar_feat, vec_feat))
+        scalar_residual, vec_residual = self.dropout(scalar_residual, vec_residual)
+        scalar_feat = scalar_feat + scalar_residual
+        vec_feat = vec_feat + vec_residual
+        scalar_feat, vec_feat = self.update_layer_norm((scalar_feat, vec_feat))
 
         return scalar_feat, vec_feat
-
-    def message(self, edges):
-
-        # concatenate x_diff and v on every edge to produce vector features
-        vec_feats = [ edges.data["x_diff"].unsqueeze(1), edges.src["v"] ]
-        if self.use_dst_feats:
-            vec_feats.append(edges.dst["v_dst_msg"])
-        vec_feats = torch.cat(vec_feats, dim=1)
-
-        # create scalar features
-        scalar_feats = [ edges.src['s'], edges.data['d'] ]
-        if self.edge_feat_size > 0:
-            scalar_feats.append(edges.data['ef'])
-
-        if self.use_dst_feats:
-            scalar_feats.append(edges.dst['s_dst_msg'])
-
-        scalar_feats = torch.cat(scalar_feats, dim=1)
-
-        scalar_message, vector_message = self.edge_message((scalar_feats, vec_feats))
-
-        return {"scalar_msg": scalar_message, "vec_msg": vector_message}

@@ -1,14 +1,11 @@
 import torch
 from pathlib import Path
-import dgl
 from torch.nn.functional import one_hot
 import math
+from torch_geometric.data import Data
 from flowmol.data_processing.priors import coupled_node_prior, edge_prior
 import functools
 
-# this might not be necessary. I think we can pass the argument collate_fn=dgl.batch to the DataLoader
-def collate(graphs):
-    return dgl.batch(graphs)
 
 class MoleculeDataset(torch.utils.data.Dataset):
 
@@ -34,7 +31,7 @@ class MoleculeDataset(torch.utils.data.Dataset):
                 dataset_config['processed_data_dir'] = str(processed_data_dir)
             else:
                 raise FileNotFoundError(f"processed data directory {dataset_config['processed_data_dir']} not found.")
-            
+
         self.processed_data_dir = processed_data_dir
 
         # load the marginal distributions of atom types and the conditional distribution of charges given atom type
@@ -50,7 +47,7 @@ class MoleculeDataset(torch.utils.data.Dataset):
 
         if self.prior_config['c']['type'] == 'marginal':
             self.prior_config['c']['kwargs']['p'] = p_c
-        
+
         if self.prior_config['c']['type'] == 'c-given-a':
             self.prior_config['c']['kwargs']['p_c_given_a'] = p_c_given_a
 
@@ -77,20 +74,20 @@ class MoleculeDataset(torch.utils.data.Dataset):
             n_atoms = n_atoms*(1+ self.fake_atom_p/2)
             n_atoms = n_atoms.round().long()
         return n_atoms
-    
+
     @functools.cached_property
     def n_edges_per_graph(self):
         return self.n_atoms_per_graph.square()
 
     def __len__(self):
         return self.node_idx_array.shape[0]
-    
+
     def __getitem__(self, idx):
         node_start_idx = self.node_idx_array[idx, 0]
         node_end_idx = self.node_idx_array[idx, 1]
         edge_start_idx = self.edge_idx_array[idx, 0]
         edge_end_idx = self.edge_idx_array[idx, 1]
-        
+
         # get data pertaining to nodes for this molecule
         positions = self.positions[node_start_idx:node_end_idx]
         atom_types = self.atom_types[node_start_idx:node_end_idx].float()
@@ -101,13 +98,9 @@ class MoleculeDataset(torch.utils.data.Dataset):
             n_real_atoms, _ = positions.shape
             max_num_fake_atoms = math.ceil(n_real_atoms*self.fake_atom_p)
             num_fake_atoms = torch.randint(low=0, high=max_num_fake_atoms, size=(1,))
-    
+
             anchor_atom_idxs = torch.randint(low=0, high=n_real_atoms, size=(num_fake_atoms,))
             fake_atom_positions = positions[anchor_atom_idxs]
-            # TODO: think about how to decide fake atom positions
-            # currently: gaussians around anchor atom 
-            # possibilities: collapse on nearest atom, random placement in molecule interior,
-            # fixed distance from acnhor atom
             fake_atom_positions = fake_atom_positions + torch.randn_like(fake_atom_positions)*self.fake_atom_std
             fake_atom_charges = torch.zeros_like(atom_charges[anchor_atom_idxs])
             fake_atom_types = torch.zeros_like(atom_types[anchor_atom_idxs])
@@ -146,24 +139,13 @@ class MoleculeDataset(torch.utils.data.Dataset):
         edge_labels = torch.cat((upper_edge_labels, upper_edge_labels))
 
         # one-hot encode edge labels and atom charges
-        edge_labels = one_hot(edge_labels.to(torch.int64), num_classes=self.n_bond_types).float() # hard-coded assumption of 4 bond types
+        edge_labels = one_hot(edge_labels.to(torch.int64), num_classes=self.n_bond_types).float()
         try:
-            atom_charges = one_hot(atom_charges + 2, num_classes=6).float() # hard-coded assumption that charges are in range [-2, 3]
+            atom_charges = one_hot(atom_charges + 2, num_classes=6).float()
         except Exception as e:
             print('an atom charge outside of the expected range was encountered')
             print(f'max atom charge: {atom_charges.max()}, min atom charge: {atom_charges.min()}')
             raise e
-
-        # create a dgl graph
-        g = dgl.graph((edges[0], edges[1]), num_nodes=n_atoms)
-
-        # add edge features
-        g.edata['e_1_true'] = edge_labels
-
-        # add node features
-        g.ndata['x_1_true'] = positions
-        g.ndata['a_1_true'] = atom_types
-        g.ndata['c_1_true'] = atom_charges
 
         # sample prior for node features, coupled to the destination features
         dst_dict = {
@@ -172,13 +154,25 @@ class MoleculeDataset(torch.utils.data.Dataset):
             'c': atom_charges
         }
         prior_node_feats = coupled_node_prior(dst_dict=dst_dict, prior_config=self.prior_config)
-        for feat in prior_node_feats:
-            g.ndata[f'{feat}_0'] = prior_node_feats[feat]
 
-        # sample the prior for the edge features    
-        upper_edge_mask = torch.zeros(g.num_edges(), dtype=torch.bool)
+        # sample the prior for the edge features
         n_upper_edges = upper_edge_idxs.shape[1]
+        upper_edge_mask = torch.zeros(edges.shape[1], dtype=torch.bool)
         upper_edge_mask[:n_upper_edges] = True
-        g.edata['e_0'] = edge_prior(upper_edge_mask, self.prior_config['e'], explicit_aromaticity=self.explicit_aromaticity)
+        e_0 = edge_prior(upper_edge_mask, self.prior_config['e'], explicit_aromaticity=self.explicit_aromaticity)
 
-        return g
+        # create a PyG Data object
+        data = Data(
+            edge_index=edges,
+            num_nodes=n_atoms,
+            x_1_true=positions,
+            a_1_true=atom_types,
+            c_1_true=atom_charges,
+            e_1_true=edge_labels,
+            x_0=prior_node_feats['x'],
+            a_0=prior_node_feats['a'],
+            c_0=prior_node_feats['c'],
+            e_0=e_0,
+        )
+
+        return data

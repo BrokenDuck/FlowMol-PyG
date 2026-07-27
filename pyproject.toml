@@ -1,12 +1,53 @@
 [project]
 name = "flowmol"
-version = "0.1"
-requires-python = ">=3.10,<3.11"
-description = "Flow matching for 3D de novo molecule generation"
+version = "0.1.0"
+description = "Pytorch Geometric port of Flowmol"
+readme = "README.md"
 authors = [
-    { name = "Ian Dunn", email = "ian.dunn@pitt.edu" }
+    { name = "QuantumDuck", email = "40206399+BrokenDuck@users.noreply.github.com" },
+]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "einops>=0.8.2",
+    "numpy>=2.5.1",
+    "pandas>=3.0.5",
+    "posebusters>=0.6.5",
+    "pyg-lib>=0.8.0",
+    "pytorch-lightning>=2.6.5",
+    "rdkit>=2026.3.4",
+    "scipy>=1.18.0",
+    "seaborn>=0.13.2",
+    "torch<2.13",
+    "torch-ema>=0.3",
+    "torch-geometric>=2.8.0.post1",
+    "torch-scatter>=2.1.2",
+    "torch-sparse>=0.6.18",
+    "torchvision>=0.27.1",
+    "useful-rdkit-utils>=1.0",
+    "wandb>=0.28.1",
 ]
 
+[project.scripts]
+flowmol = "flowmol:main"
+
+[tool.uv.sources]
+torch = { index = "pytorch" }
+torchvision = { index = "pytorch" }
+pyg-lib = { index = "pyg" }
+torch-scatter = { index = "pyg" }
+torch-sparse = { index = "pyg" }
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pyg"
+url = "https://data.pyg.org/whl/torch-2.12.0+cu132.html"
+format = "flat"
+explicit = true
+
 [build-system]
-requires = ["setuptools>=45", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.9.5,<0.10.0"]
+build-backend = "uv_build"
