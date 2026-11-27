@@ -1,10 +1,33 @@
 # FlowMol3: Flow Matching for 3D De Novo Small-Molecule Generation
 
+This repository is a PyTorch Geometric (PyG) port of [FlowMol3](https://github.com/Dunni3/FlowMol), replacing the original DGL graph backend while preserving the model architecture and compatibility with the tested pretrained weights. See [CHANGES.md](CHANGES.md) for migration details and known differences.
+
 [![arXiv](https://img.shields.io/badge/arXiv-1234.56789-b31b1b.svg?style=flat)](https://arxiv.org/abs/2508.12629)
 
 ![Image](images/ga_.png)
 
-This is the offical implementation of FlowMol, a flow matching model for unconditional 3D de novo molecule generation. The current version is FlowMol3.
+FlowMol is a flow matching model for unconditional 3D de novo molecule generation. The current version is FlowMol3; the original implementation and research are by the upstream authors.
+
+## Running tests
+
+From the repository root:
+
+```bash
+uv sync
+uv run pytest
+```
+
+To create and use the separate micromamba test environment, including a source-built DGL reference:
+
+```bash
+bash tests/setup_environment.sh
+source tests/activate.sh
+python -m pytest -q
+```
+
+The setup script requires micromamba, Git, CMake, a C++ compiler, and a CUDA toolkit at `/usr/local/cuda`. Its DGL build targets the RTX 5080 (`sm_120`); adjust the architecture flags for other GPUs. It uses Python 3.11 and a separate dependency set from the project's Python 3.13 environment. If this environment already exists, only the activation and pytest commands are needed.
+
+The pytest suite itself does not require DGL or downloads. CPU tests always run; CUDA tests skip when CUDA is unavailable. The pretrained checkpoint test skips when the local checkpoint is absent or is only a Git LFS pointer. Pytest configuration is in `pyproject.toml`.
 
 ## Citing FlowMol3 (and what's going on the the FlowMol versions?)
 
