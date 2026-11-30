@@ -57,7 +57,8 @@ class SampleAnalyzer():
             self.processed_data_dir = Path(flowmol_root()) / 'data' / dataset
 
         energy_dist_file = self.processed_data_dir / 'energy_dist.npz'
-        self.energy_div_calculator = DivergenceCalculator(energy_dist_file)
+        self.energy_dist_file = energy_dist_file
+        self.energy_div_calculator = None
 
         if use_midi_valence:
             self.valid_valency_table = midi_valence_table
@@ -215,8 +216,8 @@ class SampleAnalyzer():
 
         results = {
             'frac_valid_mols': n_valid / len(sampled_molecules),
-            'avg_frag_frac': sum(frag_fracs) / len(frag_fracs),
-            'avg_num_components': sum(num_components) / len(num_components),
+            'avg_frag_frac': sum(frag_fracs) / len(frag_fracs) if frag_fracs else 0.0,
+            'avg_num_components': sum(num_components) / len(num_components) if num_components else 0.0,
             'frac_connected': n_connected / len(sampled_molecules)
         }
 
@@ -251,6 +252,8 @@ class SampleAnalyzer():
         energies = self.compute_sample_energy(samples)
 
         # compute the Jensen-Shannon divergence between the energy distribution of the samples and the training set
+        if self.energy_div_calculator is None:
+            self.energy_div_calculator = DivergenceCalculator(self.energy_dist_file)
         js_div = self.energy_div_calculator.js_divergence(energies)
 
         return js_div
@@ -347,7 +350,7 @@ def check_stability(molecule: SampledMolecule, valid_valency_table: dict, explic
         if not explicit_aromaticity:
             valency = int(valency)
         charge = int(charge)
-        charge_to_valid_valencies = valid_valency_table[atom_type]
+        charge_to_valid_valencies = valid_valency_table.get(atom_type, {})
 
         if charge not in charge_to_valid_valencies:
             continue

@@ -108,6 +108,12 @@ Our workflow for datasets is:
 2. process the dataset using one of the `process_<dataset>.py` scripts. these scripts accept a config file as input. You can use one of the config files packaged with the trained models in the `trained_models/` directory.
 3. now you will be able to train a model using the processed dataset, as long as the dataset configuration in the config file you use to train the model matches the dataset configuration in the config file you used to process the dataset.
 
+## QM9
+
+See [the QM9 PyG guide](qm9_guide.md) for dataset preparation, the restored
+`configs/qm9_ctmc.yaml` recipe, and a reproducible GPU benchmark. The guide includes
+RTX 5080 measurements and the differences from the historical upstream recipe.
+
 <!-- ## QM9
 
 Starting from the root of this repository, run these commands to download the raw qm9 dataset:

@@ -12,7 +12,7 @@ misc_scripts/
 misc_info/
 wandb/
 notebooks/
-configs/
+configs/*
 multi_traj_mols*
 runs_*/
 eval_data/
@@ -31,6 +31,7 @@ fm3_evals/ablations/sc_runs_full
 # ignore config files except for a few
 configs/*.yml
 configs/*.yaml
+!configs/qm9_ctmc.yaml
 !configs/flowmol3.yml
 !configs/configs_dataprocessing/*aromatic*
 !configs/configs_dataprocessing/*kekulized*

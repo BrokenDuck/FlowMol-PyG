@@ -1,7 +1,7 @@
 import argparse
+import uuid
 from pathlib import Path
 import yaml
-import dgl
 from torch.utils.data import DataLoader
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import LearningRateMonitor, TQDMProgressBar
@@ -9,7 +9,6 @@ from pytorch_lightning import seed_everything
 from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.utilities import rank_zero_only
 import wandb
-import dgl
 import sys
 
 # from models.ligand_edm import LigandEquivariantDiffusion
@@ -84,7 +83,7 @@ if __name__ == "__main__":
 
     # if we are not resuming a run, generate a run_id
     if args.resume is None:
-        run_id = wandb.util.generate_id()
+        run_id = uuid.uuid4().hex[:8]
         wandb_config['id'] = run_id
     else:
         # we are resuming a run, so get the run_id from the resume file
@@ -150,7 +149,9 @@ if __name__ == "__main__":
         refresh_rate = 20
     pbar_callback = TQDMProgressBar(refresh_rate=refresh_rate)
 
-    callbacks = [checkpoint_callback, pbar_callback]
+    callbacks = [checkpoint_callback]
+    if trainer_config.get('enable_progress_bar', True):
+        callbacks.append(pbar_callback)
     if 'ema_decay' in config['training'] and config['training']['ema_decay'] > 0:
         ema = ExponentialMovingAverage(decay=config['training']['ema_decay'])
         callbacks.append(ema)

@@ -51,6 +51,7 @@ class FlowMol(pl.LightningModule):
                  distort_p: float = 0.0,
                  distort_t: float = 0.5,
                  explicit_aromaticity: bool = False,
+                 sample_analysis_config: dict = None,
                  ):
         super().__init__()
 
@@ -72,6 +73,11 @@ class FlowMol(pl.LightningModule):
         self.distort_p = distort_p
         self.distort_t = distort_t
         self.explicit_aromaticity = explicit_aromaticity
+        self.sample_analysis_config = {
+            'energy_div': False, 'functional_validity': True, 'posebusters': True,
+        }
+        if sample_analysis_config is not None:
+            self.sample_analysis_config.update(sample_analysis_config)
 
         # fake atoms settings
         self.fake_atom_p = fake_atom_p
@@ -165,10 +171,21 @@ class FlowMol(pl.LightningModule):
         self.save_hyperparameters()
 
     def configure_prior(self):
+        # FlowMol2's QM9 Gaussian checkpoint uses endpoint prediction with
+        # continuous Gaussian categorical priors, not CTMC mask tokens.
+        if self.parameterization == 'endpoint' and all(
+            self.prior_config[feat]['type'] == 'gaussian'
+            for feat in ['a', 'c', 'e']
+        ):
+            if self.weight_ae:
+                raise NotImplementedError('Weighted Gaussian endpoint losses are not supported')
+            return
         for modality in ['a', 'c', 'e']:
             prior_type = self.prior_config[modality]['type']
             if prior_type != 'ctmc':
-                raise NotImplementedError('Only ctmc masked priors are supported for categorical features. All other options depracated.')
+                raise NotImplementedError(
+                    'Supported categorical priors are CTMC masks or Gaussian priors with endpoint prediction.'
+                )
 
     def configure_loss_fns(self, device):
         # instantiate loss functions
@@ -225,9 +242,7 @@ class FlowMol(pl.LightningModule):
             self.train()
             sampled_mols_metrics = self.sample_analyzer.analyze(
                 sampled_molecules,
-                energy_div=False,
-                functional_validity=True,
-                posebusters=True,
+                **self.sample_analysis_config,
             )
             self.log_dict(sampled_mols_metrics)
 

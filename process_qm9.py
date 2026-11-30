@@ -40,8 +40,8 @@ def parse_args():
 def process_split(split_df, split_name, args, dataset_config):
 
     # get processed data directory and create it if it doesn't exist
-    output_dir = Path(config['dataset']['processed_data_dir'])
-    output_dir.mkdir(exist_ok=True) 
+    output_dir = Path(dataset_config['processed_data_dir'])
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     raw_dir = Path(dataset_config['raw_data_dir']) 
     sdf_file = raw_dir / 'gdb9.sdf'
@@ -77,10 +77,9 @@ def process_split(split_df, split_name, args, dataset_config):
 
         all_molecules.append(mol)
         smiles = Chem.MolToSmiles(mol, isomericSmiles=True)
-        if smiles is not None:
-            all_smiles.append(smiles)  # Convert mol to smiles string and append to all_smiles
+        all_smiles.append(smiles)
 
-        if len(all_molecules) > dataset_size:
+        if len(all_molecules) >= dataset_size:
             break
 
 
@@ -89,13 +88,15 @@ def process_split(split_df, split_name, args, dataset_config):
     all_atom_charges = []
     all_bond_types = []
     all_bond_idxs = []
-    all_bond_order_counts = torch.zeros(5, dtype=torch.int64)
+    explicit_aromaticity = dataset_config.get("explicit_aromaticity", False)
+    all_bond_order_counts = torch.zeros(5 if explicit_aromaticity else 4, dtype=torch.int64)
 
-    mol_featurizer = MoleculeFeaturizer(config['dataset']['atom_map'], n_cpus=args.n_cpus)
+    mol_featurizer = MoleculeFeaturizer(dataset_config['atom_map'], n_cpus=args.n_cpus,
+                                        explicit_aromaticity=explicit_aromaticity)
 
     # molecules is a list of rdkit molecules.  now we create an iterator that yields sub-lists of molecules. we do this using itertools:
     chunk_iterator = chunks(all_molecules, args.chunk_size)
-    n_chunks = len(all_molecules) // args.chunk_size + 1
+    n_chunks = (len(all_molecules) + args.chunk_size - 1) // args.chunk_size
 
     tqdm_iterator = tqdm.tqdm(chunk_iterator, desc='Featurizing molecules', total=n_chunks)
     failed_molecules_bar = tqdm.tqdm(desc="Failed Molecules", unit="molecules")
@@ -103,6 +104,7 @@ def process_split(split_df, split_name, args, dataset_config):
     # create a tqdm bar to report the total number of molecules processed
     total_molecules_bar = tqdm.tqdm(desc="Total Molecules", unit="molecules", total=len(all_molecules))
 
+    successful_smiles = []
     failed_molecules = 0
     failure_counts = defaultdict(int)
     unique_valencies = None
@@ -118,6 +120,11 @@ def process_split(split_df, split_name, args, dataset_config):
         for k, v in batch_data.failure_counts.items():
             failure_counts[k] += v
 
+        failed_idxs = set(batch_data.failed_idxs)
+        offset = len(all_positions) + failed_molecules - num_failed
+        # Keep the SMILES list aligned with successfully featurized molecules.
+        successful_smiles.extend(all_smiles[offset + i] for i in range(len(molecule_chunk)) if i not in failed_idxs)
+
         all_positions.extend(batch_data.positions)
         all_atom_types.extend(batch_data.atom_types)
         all_atom_charges.extend(batch_data.atom_charges)
@@ -129,6 +136,13 @@ def process_split(split_df, split_name, args, dataset_config):
             unique_valencies = batch_data.unique_valencies
         else:
             unique_valencies = torch.unique(torch.cat((unique_valencies, batch_data.unique_valencies), dim=0), dim=0)
+
+    if mol_featurizer.pool is not None:
+        mol_featurizer.pool.close()
+        mol_featurizer.pool.join()
+    all_smiles = successful_smiles
+    if not all_positions:
+        raise ValueError(f"No valid molecules in {split_name}")
 
     # get number of atoms in every data point
     n_atoms_list = [ x.shape[0] for x in all_positions ]
@@ -215,15 +229,16 @@ def process_split(split_df, split_name, args, dataset_config):
         json.dump(failure_counts, f)
 
     # convert unique valencies to a dict representation
-    atom_type_idxs, atom_charges, valencies = unique_valencies.unbind(dim=1)
+    atom_type_idxs, atom_charges, *valency_columns = unique_valencies.unbind(dim=1)
+    valencies = valency_columns[0] if not explicit_aromaticity else list(zip(*valency_columns))
     unique_valencies_dict = {}
     for atom_type_idx, charge, valency in zip(atom_type_idxs, atom_charges, valencies):
         atom_type_idx = int(atom_type_idx)
 
-        atom_type = config['dataset']['atom_map'][atom_type_idx]
+        atom_type = dataset_config['atom_map'][atom_type_idx]
 
         charge = int(charge)
-        valency = int(valency)
+        valency = tuple(int(v) for v in valency) if explicit_aromaticity else int(valency)
 
         if atom_type not in unique_valencies_dict:
             unique_valencies_dict[atom_type] = {}
@@ -232,7 +247,8 @@ def process_split(split_df, split_name, args, dataset_config):
         unique_valencies_dict[atom_type][charge].append(valency)
 
     # write unique valencies to a file
-    valencies_file = output_dir / f'{split_name}_valencies.json'
+    suffix = 'aromatic' if explicit_aromaticity else 'kekulized'
+    valencies_file = output_dir / f'{split_name}_valencies_{suffix}.json'
     with open(valencies_file, 'w') as f:
         json.dump(unique_valencies_dict, f)
 
@@ -250,9 +266,7 @@ if __name__ == "__main__":
     if dataset_config['dataset_name'] != 'qm9':
         raise ValueError('This script only works with the qm9 dataset')
 
-    ##########3
-    # this must be changed for the qm9 dataset
-    ############3
+    dataset_config['explicit_aromaticity'] = config['mol_fm'].get('explicit_aromaticity', False)
 
     # get qm9 csv file as a pandas dataframe
     qm9_csv_file = Path(dataset_config['raw_data_dir']) / 'gdb9.sdf.csv'
@@ -269,7 +283,10 @@ if __name__ == "__main__":
     print(f"Number of samples in val split: {n_val}")
 
     # Shuffle dataset with df.sample, then split
-    train, val, test = np.split(df.sample(frac=1, random_state=42), [n_train, n_val + n_train])
+    shuffled = df.sample(frac=1, random_state=42)
+    train = shuffled.iloc[:n_train]
+    val = shuffled.iloc[n_train:n_train + n_val]
+    test = shuffled.iloc[n_train + n_val:]
     
 
     split_names = ['train_data', 'val_data', 'test_data']
